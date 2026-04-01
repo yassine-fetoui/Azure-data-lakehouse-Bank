@@ -1,0 +1,191 @@
+name: Azure Lakehouse CI — dbt + Terraform
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main]
+
+env:
+  PYTHON_VERSION: "3.11"
+  TF_VERSION:     "1.7.0"
+
+jobs:
+
+  # ── dbt CI ────────────────────────────────────────────────────────────────
+  dbt-ci:
+    name: dbt Compile & Test
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dbt-snowflake
+        run: pip install dbt-snowflake==1.7.0
+
+      - name: Configure dbt profile
+        run: |
+          mkdir -p ~/.dbt
+          cat > ~/.dbt/profiles.yml << EOF
+          azure_data_lakehouse:
+            target: ci
+            outputs:
+              ci:
+                type: snowflake
+                account:   ${{ secrets.SNOWFLAKE_ACCOUNT }}
+                user:      ${{ secrets.SNOWFLAKE_USER }}
+                password:  ${{ secrets.SNOWFLAKE_PASSWORD }}
+                role:      TRANSFORMER
+                database:  DATA_PLATFORM
+                warehouse: COMPUTE_WH
+                schema:    CI_${{ github.run_id }}
+                threads:   4
+          EOF
+
+      - name: dbt deps + compile
+        working-directory: dbt
+        run: |
+          dbt deps
+          dbt compile --profiles-dir ~/.dbt --profile azure_data_lakehouse
+
+      - name: dbt run staging
+        working-directory: dbt
+        run: dbt run --select staging --profiles-dir ~/.dbt --profile azure_data_lakehouse --target ci
+
+      - name: dbt test — full suite
+        working-directory: dbt
+        run: dbt test --profiles-dir ~/.dbt --profile azure_data_lakehouse --target ci
+
+      - name: Post results as PR comment
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const icon = '${{ job.status }}' === 'success' ? '✅' : '❌';
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `## dbt CI ${icon}\n**Status:** ${{ job.status }}\n**Branch:** \`${{ github.head_ref }}\`\n${
+                '${{ job.status }}' !== 'success'
+                  ? '> ⚠️ **Blocked — fix failing dbt tests before merging.**'
+                  : '> All dbt tests passed.'
+              }`
+            });
+
+      - name: Cleanup CI schema
+        if: always()
+        working-directory: dbt
+        run: dbt run-operation drop_schema --args "{'schema_name': 'CI_${{ github.run_id }}'}" --profiles-dir ~/.dbt --profile azure_data_lakehouse --target ci || true
+
+  # ── Terraform CI ──────────────────────────────────────────────────────────
+  terraform-plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+
+    permissions:
+      contents:      read
+      pull-requests: write
+      id-token:      write   # OIDC — no static Azure credentials
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC — no secrets in code)
+        uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform fmt check
+        working-directory: terraform
+        run: terraform fmt -check -recursive
+
+      - name: Terraform init
+        working-directory: terraform
+        run: terraform init -backend-config="use_azuread_auth=true"
+
+      - name: Checkov security scan
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory:    terraform
+          framework:    terraform
+          soft_fail:    false
+
+      - name: Terraform plan
+        working-directory: terraform
+        run: |
+          terraform plan \
+            -var-file="environments/dev.tfvars" \
+            -no-color 2>&1 | tee plan_output.txt
+        id: plan
+
+      - name: Post plan as PR comment
+        uses: actions/github-script@v7
+        if: always()
+        with:
+          script: |
+            const fs = require('fs');
+            const plan = fs.readFileSync('terraform/plan_output.txt', 'utf8').slice(0, 60000);
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `## Terraform Plan\n**Status:** ${{ steps.plan.outcome }}\n<details><summary>Show Plan</summary>\n\n\`\`\`\n${plan}\n\`\`\`\n</details>\n\n> ⚠️ Review any \`destroy\` operations carefully.`
+            });
+
+  # ── Deploy on merge ───────────────────────────────────────────────────────
+  deploy-dev:
+    name: Deploy to Dev
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: dev
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform init + apply
+        working-directory: terraform
+        run: |
+          terraform init -backend-config="use_azuread_auth=true"
+          terraform apply -var-file="environments/dev.tfvars" -auto-approve
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: dbt deploy
+        working-directory: dbt
+        run: |
+          pip install dbt-snowflake==1.7.0
+          dbt deps
+          dbt run  --target dev
+          dbt snapshot --target dev
+          dbt test --target dev

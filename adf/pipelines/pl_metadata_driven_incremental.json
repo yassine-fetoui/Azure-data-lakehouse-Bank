@@ -1,0 +1,130 @@
+{
+  "name": "pl_metadata_driven_incremental",
+  "description": "Metadata-driven incremental load pipeline for Azure Data Lakehouse.\nChallenge solved: NULL watermark causing silent empty loads.\nSolution: NULL-safe watermark resolution with COALESCE default.",
+  "properties": {
+    "activities": [
+      {
+        "name": "Lookup_Watermark",
+        "description": "Fetch last successful load watermark from control table.\nNULL-safe: returns 1900-01-01 for new tables to trigger full load.",
+        "type": "Lookup",
+        "typeProperties": {
+          "source": {
+            "type": "AzureSqlSource",
+            "sqlReaderQuery": {
+              "value": "SELECT\n    COALESCE(\n        last_load_timestamp,\n        '1900-01-01 00:00:00'\n    ) AS watermark,\n    COALESCE(load_type, 'FULL') AS load_type,\n    source_table\nFROM pipeline_control.watermark_registry\nWHERE source_table = '@{pipeline().parameters.source_table}'\n  AND is_active = 1",
+              "type": "Expression"
+            }
+          },
+          "dataset": {
+            "referenceName": "ds_azure_sql_control",
+            "type": "DatasetReference"
+          },
+          "firstRowOnly": true
+        }
+      },
+      {
+        "name": "If_Full_Or_Incremental",
+        "description": "Route to full load (new table) or incremental load (existing table)",
+        "type": "IfCondition",
+        "dependsOn": [
+          { "activity": "Lookup_Watermark", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@equals(activity('Lookup_Watermark').output.firstRow.load_type, 'INCREMENTAL')",
+            "type": "Expression"
+          },
+          "ifTrueActivities": [
+            {
+              "name": "Copy_Incremental",
+              "description": "Copy only records modified after the watermark.\nChallenge: NULL watermark was passing NULL to WHERE clause = zero rows silently.",
+              "type": "Copy",
+              "typeProperties": {
+                "source": {
+                  "type": "AzureSqlSource",
+                  "sqlReaderQuery": {
+                    "value": "SELECT *\nFROM @{pipeline().parameters.source_table}\nWHERE @{pipeline().parameters.watermark_column}\n    > '@{activity('Lookup_Watermark').output.firstRow.watermark}'\n  AND @{pipeline().parameters.watermark_column}\n    <= GETUTCDATE()",
+                    "type": "Expression"
+                  }
+                },
+                "sink": {
+                  "type": "ParquetSink",
+                  "storeSettings": {
+                    "type": "AzureBlobFSWriteSettings",
+                    "copyBehavior": "PreserveHierarchy"
+                  }
+                },
+                "translator": { "type": "TabularTranslator", "typeConversion": true }
+              }
+            }
+          ],
+          "ifFalseActivities": [
+            {
+              "name": "Copy_Full_Load",
+              "description": "Full load for new or reset tables",
+              "type": "Copy",
+              "typeProperties": {
+                "source": {
+                  "type": "AzureSqlSource",
+                  "sqlReaderQuery": {
+                    "value": "SELECT * FROM @{pipeline().parameters.source_table}",
+                    "type": "Expression"
+                  }
+                },
+                "sink": {
+                  "type": "ParquetSink",
+                  "storeSettings": { "type": "AzureBlobFSWriteSettings" }
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "Databricks_Transform",
+        "description": "Trigger Databricks notebook to transform Bronze → Silver",
+        "type": "DatabricksNotebook",
+        "dependsOn": [
+          { "activity": "If_Full_Or_Incremental", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "notebookPath": "/data-platform/silver_transform",
+          "baseParameters": {
+            "source_table": { "value": "@pipeline().parameters.source_table", "type": "Expression" },
+            "watermark":    { "value": "@activity('Lookup_Watermark').output.firstRow.watermark", "type": "Expression" }
+          }
+        },
+        "linkedServiceName": { "referenceName": "ls_databricks", "type": "LinkedServiceReference" }
+      },
+      {
+        "name": "Update_Watermark",
+        "description": "Update watermark ONLY after successful transform.\nIf Databricks fails, watermark stays put — next run retries safely.",
+        "type": "SqlServerStoredProcedure",
+        "dependsOn": [
+          { "activity": "Databricks_Transform", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "storedProcedureName": "[pipeline_control].[usp_update_watermark]",
+          "storedProcedureParameters": {
+            "source_table":         { "value": "@pipeline().parameters.source_table", "type": "String" },
+            "new_watermark":        { "value": "@utcNow()", "type": "String" },
+            "rows_processed":       { "value": "@activity('Copy_Incremental').output.rowsCopied", "type": "Int32" },
+            "pipeline_run_id":      { "value": "@pipeline().RunId", "type": "String" }
+          }
+        },
+        "linkedServiceName": { "referenceName": "ls_azure_sql", "type": "LinkedServiceReference" }
+      }
+    ],
+    "parameters": {
+      "source_table":        { "type": "string" },
+      "watermark_column":    { "type": "string", "defaultValue": "ModifiedDate" },
+      "target_container":    { "type": "string", "defaultValue": "bronze" },
+      "target_folder":       { "type": "string" }
+    },
+    "annotations": [
+      "metadata-driven",
+      "incremental-load",
+      "production"
+    ]
+  }
+}
